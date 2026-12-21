@@ -5,7 +5,7 @@ import tempfile
 import edge_tts
 import httpx
 
-from config import IRODORI_TTS_URL, IRODORI_VOICE, LANG_CONFIG
+from config import IRODORI_MODEL, IRODORI_TTS_URL, IRODORI_VOICE, LANG_CONFIG
 
 logger = logging.getLogger(__name__)
 
@@ -22,7 +22,7 @@ async def _synthesize_irodori(text: str) -> str:
     fd, path = tempfile.mkstemp(suffix=".wav")
     os.close(fd)
     payload = {
-        "model": "irodori-tts",
+        "model": IRODORI_MODEL,
         "input": text,
         "voice": IRODORI_VOICE,
         "response_format": "wav",

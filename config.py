@@ -53,6 +53,8 @@ SEARXNG_URL = os.getenv("SEARXNG_URL", "").rstrip("/")
 # 本機 Irodori-TTS（日文專用；留空或連線失敗時自動 fallback 到 edge-tts）
 IRODORI_TTS_URL = os.getenv("IRODORI_TTS_URL", "").rstrip("/")
 IRODORI_VOICE = os.getenv("IRODORI_VOICE", "default").strip()
+# irodori-cpu serve 的 model id（如 irodori-tts-v5-mf）；舊式 server 用 irodori-tts
+IRODORI_MODEL = os.getenv("IRODORI_MODEL", "irodori-tts").strip()
 
 # 常駐 Webhook 服務（FastAPI）
 WEBHOOK_HOST = os.getenv("WEBHOOK_HOST", "0.0.0.0").strip()
