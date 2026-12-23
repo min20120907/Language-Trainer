@@ -40,6 +40,11 @@ _DEFAULT_LADDER = (
 GEMINI_MODEL_LADDER: list[str] = [
     m.strip() for m in os.getenv("GEMINI_MODEL_LADDER", _DEFAULT_LADDER).split(",") if m.strip()
 ]
+# quota 還很多時不要碰本機模型：只有整條 Gemini 梯次都失敗（全部冷卻/逾時）才 fallback。
+# 設 LOCAL_FALLBACK_ONLY_WHEN_GEMINI_DOWN=false 可回到「單次 Gemini 失敗就用本機」。
+LOCAL_FALLBACK_ONLY_WHEN_GEMINI_DOWN = (
+    os.getenv("LOCAL_FALLBACK_ONLY_WHEN_GEMINI_DOWN", "true").lower() == "true"
+)
 
 # 本機 llama-swap / LiteLLM OpenAI 相容端點
 LOCAL_LLM_URL = os.getenv("LOCAL_LLM_URL", "http://127.0.0.1:8090/v1").rstrip("/")

@@ -301,8 +301,8 @@ async def on_message(message: discord.Message) -> None:
                 lang, topic, questions, history, message.content.strip()
             )
         except Exception as exc:
-            logger.exception("grade_reply failed: %s", exc)
-            await message.reply("不好意思，批改時出了點問題，請再試一次 🙏", mention_author=False)
+            logger.warning("grade_reply failed: %s", exc)
+            await message.reply("AI 助教現在有點忙，請再試一次 🙏", mention_author=False)
             return
         score = int(result.get("score", 5))
         verdict = result.get("verdict", "encourage")

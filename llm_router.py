@@ -12,6 +12,7 @@ from config import (
     LANG_CONFIG,
     LLM_TIMEOUT,
     LOCAL_DISABLE_THINKING,
+    LOCAL_FALLBACK_ONLY_WHEN_GEMINI_DOWN,
     LOCAL_LLM_API_KEY,
     LOCAL_LLM_URL,
     LOCAL_MODEL_FALLBACK,
@@ -55,6 +56,12 @@ def _extract_json_block(text: str) -> dict:
         if start != -1 and end > start:
             return json.loads(text[start:end + 1])
         raise
+
+
+def _gemini_unavailable() -> bool:
+    """整條 Gemini 梯次都在冷卻 → 才真的算『Gemini 不可用』。"""
+    ladder = GEMINI_MODEL_LADDER or [GEMINI_MODEL]
+    return bool(ladder) and all(_in_cooldown(m) > 0 for m in ladder)
 
 
 async def _call_gemini_json(prompt: str, max_output_tokens: int = 600) -> tuple[str, str]:
@@ -163,8 +170,12 @@ async def _call_local_openai(
         resp.raise_for_status()
         data = resp.json()
         msg = data["choices"][0]["message"]
-        # 有些 thinking 模型即使關了 thinking 仍只回 reasoning_content
-        return (msg.get("content") or msg.get("reasoning_content") or "").strip()
+        content = (msg.get("content") or "").strip()
+        if not content and not json_mode:
+            # 有些 thinking 模型即使關了 thinking 仍只回 reasoning_content；
+            # JSON 模式不能拿 reasoning 充數（它不是 JSON）
+            content = (msg.get("reasoning_content") or "").strip()
+        return content
 
 
 async def generate_daily_bundle(
@@ -289,6 +300,10 @@ async def grade_reply(
         raw, used = await _call_gemini_json(prompt, max_output_tokens=480)
         return _extract_json_block(raw), used
     except Exception as exc:
+        # quota 還很多時不要碰本機：Gemini 只是這一則失敗（例如 JSON 截斷）就往上丟，
+        # 由呼叫端回一則友善訊息；只有整條梯次都不可用才用本機。
+        if LOCAL_FALLBACK_ONLY_WHEN_GEMINI_DOWN and not _gemini_unavailable():
+            raise
         logger.warning("Gemini grade failed, falling back to local model: %s", exc)
         sys_p = "你是溫柔鼓勵型的語言助教，只回傳合法 JSON，中文一律使用台灣繁體中文。"
         raw = await _call_local_openai(
