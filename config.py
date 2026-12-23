@@ -31,11 +31,11 @@ DISCORD_BOT_TOKEN = os.getenv("DISCORD_BOT_TOKEN", "").strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
 
-# Google 模型梯次：依聰明度由高到低，quota/503/429 就往下丟一層。
+# Google 模型梯次：穩定優先（實測 gemma-4-26b/31b 幾乎每次 503，排最後），quota/503/429 就往下丟一層。
 # 逗號分隔；設 GEMINI_MODEL_LADDER 可完整覆寫，否則用此預設順序。
 _DEFAULT_LADDER = (
-    "gemma-4-26b-a4b-it,gemma-4-31b-it,gemini-3.1-flash-lite,gemini-3.5-flash-lite,"
-    "gemini-3-flash-preview,gemini-3.6-flash,gemini-3.8-flash,gemini-4-hydrogen,gemini-helium"
+    "gemini-3.1-flash-lite,gemini-3.5-flash-lite,gemini-3-flash-preview,gemini-3.6-flash,"
+    "gemini-3.8-flash,gemini-helium,gemini-4-hydrogen,gemma-4-26b-a4b-it,gemma-4-31b-it"
 )
 GEMINI_MODEL_LADDER: list[str] = [
     m.strip() for m in os.getenv("GEMINI_MODEL_LADDER", _DEFAULT_LADDER).split(",") if m.strip()
