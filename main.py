@@ -1,6 +1,8 @@
 import asyncio
+import json
 import logging
 import os
+import re
 
 import discord
 import uvicorn
@@ -82,6 +84,30 @@ async def _cleanup_file(path: str | None) -> None:
             os.remove(path)
         except OSError:
             pass
+
+
+def _strip_raw_json(text: str) -> str:
+    """去掉誤混進 feedback 的 JSON 片段（本機模型有時會原樣吐整段 JSON）。"""
+    if not isinstance(text, str):
+        return ""
+    s = text.strip()
+    if not s:
+        return ""
+    if s.startswith("{") or '"score"' in s or '"verdict"' in s:
+        # 先找可解析的 JSON 物件，取出它的 feedback/follow_up
+        start, end = s.find("{"), s.rfind("}")
+        if start != -1 and end > start:
+            try:
+                obj = json.loads(s[start:end + 1])
+                inner = obj.get("feedback") or obj.get("follow_up") or ""
+                return _strip_raw_json(inner) if inner else ""
+            except Exception:
+                pass
+        # 無法解析：直接移除大括號片段與欄位名殘留
+        s = re.sub(r"\{.*?\}", "", s, flags=re.S)
+        s = re.sub(r'"(score|verdict|feedback|follow_up|tts_text|tts_kana|needs_deep_explain)"\s*:\s*', "", s)
+        s = s.replace('"', "").strip(" ,\n")
+    return s.strip()
 
 
 async def post_daily_prompts(target_langs: list[str] | None = None) -> dict[str, str]:
@@ -284,6 +310,10 @@ async def on_message(message: discord.Message) -> None:
         follow_up = result.get("follow_up", "你要不要再多補充一句你的想法？")
         tts_text = result.get("tts_text", "")
         tts_kana = result.get("tts_kana", "")
+
+        # 本機模型偶爾會把 JSON 原樣吐在 feedback/follow_up（實測），先清掉
+        feedback = _strip_raw_json(feedback) or "很棒的嘗試！"
+        follow_up = _strip_raw_json(follow_up) or "你要不要再多補充一句你的想法？"
 
         deep_note = ""
         if llm_router.should_use_deep_explain(message.content, result):

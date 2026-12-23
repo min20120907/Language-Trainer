@@ -1,6 +1,7 @@
 import json
 import logging
 import re
+import time
 
 import httpx
 
@@ -27,6 +28,20 @@ _LADDERABLE_STATUS = {429, 500, 503, 504}
 _ATTEMPTS_PER_MODEL = 2
 # 每層最多等幾秒（Gemini 免費層偶爾卡住，避免整個 bot 卡死）
 _GEMINI_TIMEOUT = min(LLM_TIMEOUT, 30.0)
+# 同一層連續失敗（503/429）後暫時跳過，不要在每一則訊息都重試壞掉的層
+_MODEL_COOLDOWN_SEC = 600
+_model_cooldown: dict[str, float] = {}
+
+
+def _in_cooldown(model: str) -> float:
+    """回傳剩餘冷卻秒數（0 = 可用）。"""
+    until = _model_cooldown.get(model, 0)
+    return max(0.0, until - time.time())
+
+
+def _start_cooldown(model: str, reason: str) -> None:
+    _model_cooldown[model] = time.time() + _MODEL_COOLDOWN_SEC
+    logger.info("Gemini %s 冷卻 %ds（%s）", model, _MODEL_COOLDOWN_SEC, reason[:60])
 
 
 def _extract_json_block(text: str) -> dict:
@@ -53,7 +68,12 @@ async def _call_gemini_json(prompt: str, max_output_tokens: int = 600) -> tuple[
 
     ladder = GEMINI_MODEL_LADDER or [GEMINI_MODEL]
     last_exc: Exception | None = None
+    skipped = [m for m in ladder if _in_cooldown(m)]
+    if skipped:
+        logger.info("Gemini ladder: 跳過冷卻中的 %s", ", ".join(skipped))
     for model in ladder:
+        if _in_cooldown(model):
+            continue  # 最近失敗過，冷卻中
         url = (
             f"https://generativelanguage.googleapis.com/v1beta/models/"
             f"{model}:generateContent?key={GEMINI_API_KEY}"
@@ -75,6 +95,7 @@ async def _call_gemini_json(prompt: str, max_output_tokens: int = 600) -> tuple[
                     if resp.status_code in _LADDERABLE_STATUS:
                         logger.warning("Gemini %s → HTTP %s（%s），降一層", model, resp.status_code, err)
                         last_exc = RuntimeError(f"{model}: HTTP {resp.status_code} {err}")
+                        _start_cooldown(model, err)
                         break  # 換下一層
                     # 非容量類錯誤：同層重試一次，仍失敗再換層
                     last_exc = RuntimeError(f"{model}: HTTP {resp.status_code} {err}")
@@ -82,6 +103,11 @@ async def _call_gemini_json(prompt: str, max_output_tokens: int = 600) -> tuple[
                     continue
                 data = resp.json()
                 cands = data.get("candidates") or []
+                if cands and cands[0].get("finishReason") == "MAX_TOKENS":
+                    # 輸出被 maxOutputTokens 截斷 → JSON 一定不完整，直接換下一層
+                    last_exc = RuntimeError(f"{model}: truncated (MAX_TOKENS)")
+                    logger.warning("Gemini %s 輸出被截斷（MAX_TOKENS），降一層", model)
+                    break
                 parts = (cands[0].get("content", {}).get("parts") if cands else None) or []
                 text = "".join(p.get("text", "") for p in parts)
                 if not text.strip():
@@ -168,6 +194,7 @@ async def generate_daily_bundle(
         "tts_kana（僅 ja 需要純假名讀音，其他語種留空字串）。\n"
         "只回傳合法 JSON，鍵名為語種代碼。\n"
         "語種清單：\n" + "\n".join(context_lines)
+        + "\n只輸出 JSON 物件本身，不要任何說明文字。"
     )
 
     try:
@@ -259,7 +286,7 @@ async def grade_reply(
     )
 
     try:
-        raw, used = await _call_gemini_json(prompt, max_output_tokens=320)
+        raw, used = await _call_gemini_json(prompt, max_output_tokens=480)
         return _extract_json_block(raw), used
     except Exception as exc:
         logger.warning("Gemini grade failed, falling back to local model: %s", exc)
