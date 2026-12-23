@@ -46,6 +46,15 @@ LOCAL_LLM_URL = os.getenv("LOCAL_LLM_URL", "http://127.0.0.1:8090/v1").rstrip("/
 LOCAL_LLM_API_KEY = os.getenv("LOCAL_LLM_API_KEY", "local").strip()
 LOCAL_MODEL_LONG = os.getenv("LOCAL_MODEL_LONG", "qwen3.8-27b").strip()
 LOCAL_MODEL_FALLBACK = os.getenv("LOCAL_MODEL_FALLBACK", "inkling-2-mini").strip()
+# 本機模型是 thinking 模型時，長解析會把 token 全花在 reasoning（實測 max_tokens=900 → content 常被截斷或空）。
+# 用 chat_template_kwargs 關掉 thinking（llama.cpp --jinja 支援 enable_thinking），可設 LOCAL_DISABLE_THINKING=false 取消。
+LOCAL_DISABLE_THINKING = os.getenv("LOCAL_DISABLE_THINKING", "true").lower() == "true"
+# 一次 LLM 呼叫最多等多久（秒）
+LLM_TIMEOUT = float(os.getenv("LLM_TIMEOUT", "60"))
+# 同一個討論串送給模型的最近對話筆數
+HISTORY_LIMIT = _env_int("HISTORY_LIMIT", 6)
+# 每日新題時，送給模型參考的最近主題（避免話題重複）
+RECENT_TOPICS_LIMIT = _env_int("RECENT_TOPICS_LIMIT", 6)
 
 # 本機 SearXNG（留空則略過連網抓題）
 SEARXNG_URL = os.getenv("SEARXNG_URL", "").rstrip("/")
@@ -66,6 +75,9 @@ DB_PATH = os.getenv("DB_PATH", "data/polyglot_bot.db").strip()
 TIMEZONE = os.getenv("TIMEZONE", "Asia/Taipei").strip()
 DAILY_HOUR = _env_int("DAILY_HOUR", 8)
 DAILY_MINUTE = _env_int("DAILY_MINUTE", 0)
+# 當地新聞摘要（每日一次）
+NEWS_HOUR = _env_int("NEWS_HOUR", 18)
+NEWS_MINUTE = _env_int("NEWS_MINUTE", 30)
 ENABLE_TTS_DAILY = os.getenv("ENABLE_TTS_DAILY", "true").lower() == "true"
 ENABLE_IMAGE_CARDS = os.getenv("ENABLE_IMAGE_CARDS", "true").lower() == "true"
 

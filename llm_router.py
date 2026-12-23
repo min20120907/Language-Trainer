@@ -9,6 +9,8 @@ from config import (
     GEMINI_MODEL,
     GEMINI_MODEL_LADDER,
     LANG_CONFIG,
+    LLM_TIMEOUT,
+    LOCAL_DISABLE_THINKING,
     LOCAL_LLM_API_KEY,
     LOCAL_LLM_URL,
     LOCAL_MODEL_FALLBACK,
@@ -23,20 +25,20 @@ DEEP_TRIGGER_KEYWORDS = ("詳細", "解釋", "為什麼", "文法", "展開", "�
 _LADDERABLE_STATUS = {429, 500, 503, 504}
 # 每層最多嘗試幾次（含第一次）
 _ATTEMPTS_PER_MODEL = 2
+# 每層最多等幾秒（Gemini 免費層偶爾卡住，避免整個 bot 卡死）
+_GEMINI_TIMEOUT = min(LLM_TIMEOUT, 30.0)
 
 
 def _extract_json_block(text: str) -> dict:
-    """從 LLM 文字輸出安全解析 JSON。"""
-    text = text.strip()
-    if text.startswith("```"):
-        text = re.sub(r"^```(?:json)?\s*", "", text)
-        text = re.sub(r"\s*```$", "", text)
+    """從 LLM 文字輸出安全解析 JSON（容忍 markdown 圍欄與前後雜訊）。"""
+    text = (text or "").strip()
+    text = re.sub(r"```(?:json)?", "", text).replace("```", "").strip()
     try:
         return json.loads(text)
     except json.JSONDecodeError:
-        match = re.search(r"\{.*\}", text, flags=re.DOTALL)
-        if match:
-            return json.loads(match.group(0))
+        start, end = text.find("{"), text.rfind("}")
+        if start != -1 and end > start:
+            return json.loads(text[start:end + 1])
         raise
 
 
@@ -66,7 +68,7 @@ async def _call_gemini_json(prompt: str, max_output_tokens: int = 600) -> tuple[
         }
         for attempt in range(1, _ATTEMPTS_PER_MODEL + 1):
             try:
-                async with httpx.AsyncClient(timeout=20.0) as client:
+                async with httpx.AsyncClient(timeout=_GEMINI_TIMEOUT) as client:
                     resp = await client.post(url, json=payload)
                 if resp.status_code != 200:
                     err = _err_summary(resp)
@@ -79,7 +81,8 @@ async def _call_gemini_json(prompt: str, max_output_tokens: int = 600) -> tuple[
                     logger.warning("Gemini %s → HTTP %s（%s），attempt %d", model, resp.status_code, err, attempt)
                     continue
                 data = resp.json()
-                parts = data["candidates"][0]["content"]["parts"]
+                cands = data.get("candidates") or []
+                parts = (cands[0].get("content", {}).get("parts") if cands else None) or []
                 text = "".join(p.get("text", "") for p in parts)
                 if not text.strip():
                     # thinking 模型可能把 token 全花在推理上，回空字串 → 當作失敗換層
@@ -123,28 +126,39 @@ async def _call_local_openai(
     }
     if json_mode:
         payload["response_format"] = {"type": "json_object"}
+    if LOCAL_DISABLE_THINKING:
+        # thinking 模型會把 max_tokens 全花在 reasoning，content 常為空或被截斷
+        payload["chat_template_kwargs"] = {"enable_thinking": False}
 
-    async with httpx.AsyncClient(timeout=60.0) as client:
+    async with httpx.AsyncClient(timeout=LLM_TIMEOUT) as client:
         resp = await client.post(
             f"{LOCAL_LLM_URL}/chat/completions", headers=headers, json=payload
         )
         resp.raise_for_status()
         data = resp.json()
-        return data["choices"][0]["message"]["content"]
+        msg = data["choices"][0]["message"]
+        # 有些 thinking 模型即使關了 thinking 仍只回 reasoning_content
+        return (msg.get("content") or msg.get("reasoning_content") or "").strip()
 
 
 async def generate_daily_bundle(
     news_by_lang: dict[str, list[str]],
     target_langs: list[str] | None = None,
+    recent_topics: dict[str, list[str]] | None = None,
 ) -> tuple[dict[str, dict], str]:
-    """一次打包多語種出題以節省 Gemini 免費額度，失敗則 fallback 本機模型。"""
+    """一次打包多語種出題以節省 Gemini 免費額度，失敗則 fallback 本機模型。
+
+    ``recent_topics`` 是各語種最近出過的主題，用來避免每天重複同類話題。
+    """
     langs = target_langs or list(LANG_CONFIG.keys())
     context_lines = []
     for code in langs:
         cfg = LANG_CONFIG[code]
         news = " / ".join(news_by_lang.get(code, [])) or "無（請自行出生活實用話題）"
+        past = "、".join((recent_topics or {}).get(code, [])[:6])
+        avoid = f"（最近已出過，請換新角度：{past}）" if past else ""
         context_lines.append(
-            f"- {code}（{cfg.name}，重點：{cfg.focus}）參考關鍵字：{news}"
+            f"- {code}（{cfg.name}，重點：{cfg.focus}）參考關鍵字：{news}{avoid}"
         )
 
     prompt = (
@@ -164,6 +178,50 @@ async def generate_daily_bundle(
         sys_p = "你只輸出合法 JSON，所有中文解說必須使用台灣繁體中文。"
         raw = await _call_local_openai(
             sys_p, prompt, model=LOCAL_MODEL_LONG, max_tokens=1200, json_mode=True
+        )
+        return _extract_json_block(raw), LOCAL_MODEL_LONG
+
+
+async def generate_news_bundle(
+    news_by_lang: dict[str, list[str]],
+    target_langs: list[str] | None = None,
+    recent_topics: dict[str, list[str]] | None = None,
+) -> tuple[dict[str, dict], str]:
+    """把搜到的當地新聞關鍵字整理成各語種的「時事學習」小卡（JSON）。
+
+    每語種回傳：headline（目標語標題）、summary（2-3 句目標語摘要）、
+    vocab（3 個單字：word/reading/meaning）、question（一句討論題）。
+    """
+    langs = target_langs or list(LANG_CONFIG.keys())
+    lines = []
+    for code in langs:
+        cfg = LANG_CONFIG[code]
+        news = " / ".join(news_by_lang.get(code, [])) or "無（請出一般生活時事話題）"
+        past = "、".join((recent_topics or {}).get(code, [])[:5])
+        avoid = f"（避免重複：{past}）" if past else ""
+        lines.append(f"- {code}（{cfg.name}）：新聞關鍵字：{news}{avoid}")
+
+    prompt = (
+        "你是多語學習社群助教。以下是各語種當地的新聞關鍵字，請為每個語種挑 1-2 則，"
+        "寫成給學習者看的時事小卡。\n"
+        "每個語種輸出一個 JSON 物件，鍵為語種代碼，值含：\n"
+        "  headline：用該語言寫的一句話標題（不要翻譯成中文）\n"
+        "  summary：用該語言寫 2-3 句摘要（簡短、適合中級學習者）\n"
+        "  vocab：3 個單字的陣列，每個含 word（該語言）、reading（讀音，中文或羅馬字皆可）、"
+        "meaning（繁體中文解釋）\n"
+        "  question：用該語言寫一句討論題，鼓勵學員分享看法\n"
+        "只回傳合法 JSON，不要 markdown。中文說明一律台灣繁體中文。\n"
+        "語種清單：\n" + "\n".join(lines)
+    )
+
+    try:
+        raw, used = await _call_gemini_json(prompt, max_output_tokens=1400)
+        return _extract_json_block(raw), used
+    except Exception as exc:
+        logger.warning("Gemini news bundle failed, falling back to local LLM: %s", exc)
+        sys_p = "你只輸出合法 JSON，所有中文解說必須使用台灣繁體中文。"
+        raw = await _call_local_openai(
+            sys_p, prompt, model=LOCAL_MODEL_LONG, max_tokens=1600, json_mode=True
         )
         return _extract_json_block(raw), LOCAL_MODEL_LONG
 
@@ -207,9 +265,20 @@ async def grade_reply(
         logger.warning("Gemini grade failed, falling back to local model: %s", exc)
         sys_p = "你是溫柔鼓勵型的語言助教，只回傳合法 JSON，中文一律使用台灣繁體中文。"
         raw = await _call_local_openai(
-            sys_p, prompt, model=LOCAL_MODEL_FALLBACK, max_tokens=450, json_mode=True
+            sys_p, prompt, model=LOCAL_MODEL_FALLBACK, max_tokens=600, json_mode=True
         )
-        return _extract_json_block(raw), LOCAL_MODEL_FALLBACK
+        try:
+            return _extract_json_block(raw), LOCAL_MODEL_FALLBACK
+        except Exception as exc2:
+            # 本機模型回了不是 JSON 的文字：降級成「只給回饋」，不要讓整個 on_message 掛掉
+            logger.warning("Local grade reply was not JSON (%s) — degrading to plain feedback", exc2)
+            fallback = {
+                "score": 5, "verdict": "encourage",
+                "feedback": (raw or "很棒的嘗試！")[:300],
+                "follow_up": "你要不要再多補充一句你的想法？",
+                "tts_text": "", "tts_kana": "", "needs_deep_explain": False,
+            }
+            return fallback, LOCAL_MODEL_FALLBACK
 
 
 def should_use_deep_explain(user_msg: str, result: dict) -> bool:
@@ -232,6 +301,14 @@ async def generate_deep_explanation(lang: str, user_msg: str, brief_feedback: st
         "請用條列方式補充：1) 關鍵文法/語感解析 2) 2個更道地的說法對照 3) 延伸練習提問。"
     )
     text = await _call_local_openai(
-        sys_p, user_p, model=LOCAL_MODEL_LONG, max_tokens=900, json_mode=False
+        sys_p, user_p, model=LOCAL_MODEL_LONG, max_tokens=1400, json_mode=False
     )
+    if not text:
+        # 空回覆時換備援模型再試一次（實測 thinking 模型容易把額度燒在 reasoning）
+        text = await _call_local_openai(
+            sys_p, user_p, model=LOCAL_MODEL_FALLBACK, max_tokens=1400, json_mode=False
+        )
+        if text:
+            return text.strip(), LOCAL_MODEL_FALLBACK
+        raise RuntimeError("本機模型回覆為空（thinking 額度用盡？）")
     return text.strip(), LOCAL_MODEL_LONG

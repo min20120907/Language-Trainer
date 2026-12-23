@@ -22,7 +22,11 @@ from config import (
     DISCORD_BOT_TOKEN,
     ENABLE_IMAGE_CARDS,
     ENABLE_TTS_DAILY,
+    HISTORY_LIMIT,
     LANG_CONFIG,
+    NEWS_HOUR,
+    NEWS_MINUTE,
+    RECENT_TOPICS_LIMIT,
     TIMEZONE,
     WEBHOOK_HOST,
     WEBHOOK_PORT,
@@ -56,6 +60,13 @@ class PolyglotBot(discord.Client):
         )
         self.scheduler.start()
         logger.info("DB initialized & daily cron scheduled at %02d:%02d %s", DAILY_HOUR, DAILY_MINUTE, TIMEZONE)
+        self.scheduler.add_job(
+            post_news_digests,
+            CronTrigger(hour=NEWS_HOUR, minute=NEWS_MINUTE, timezone=TIMEZONE),
+            id="news_digests",
+            replace_existing=True,
+        )
+        logger.info("News digest cron scheduled at %02d:%02d %s", NEWS_HOUR, NEWS_MINUTE, TIMEZONE)
 
     async def on_ready(self) -> None:
         logger.info("Logged in as %s (id=%s)", self.user, self.user.id)
@@ -84,10 +95,13 @@ async def post_daily_prompts(target_langs: list[str] | None = None) -> dict[str,
         return {}
 
     news_by_lang = {}
+    recent_by_lang: dict[str, list[str]] = {}
     for code in langs:
         news_by_lang[code] = await searxng_client.fetch_topics(code, max_results=3)
+        # 最近出過的主題一起送進 prompt，避免每天話題重複
+        recent_by_lang[code] = await db.get_recent_topics(code, limit=RECENT_TOPICS_LIMIT)
 
-    bundle, model_used = await llm_router.generate_daily_bundle(news_by_lang, langs)
+    bundle, model_used = await llm_router.generate_daily_bundle(news_by_lang, langs, recent_by_lang)
     posted: dict[str, str] = {}
 
     for code in langs:
@@ -145,6 +159,71 @@ async def post_daily_prompts(target_langs: list[str] | None = None) -> dict[str,
     return posted
 
 
+async def post_news_digests(target_langs: list[str] | None = None) -> dict[str, str]:
+    """抓當地新聞並整理成各語種的時事學習小卡，發到對應頻道。"""
+    langs = [
+        code
+        for code in (target_langs or list(LANG_CONFIG.keys()))
+        if code in LANG_CONFIG and LANG_CONFIG[code].channel_id > 0
+    ]
+    if not langs:
+        logger.warning("No valid language channels configured for news.")
+        return {}
+
+    news_by_lang: dict[str, list[str]] = {}
+    recent_by_lang: dict[str, list[str]] = {}
+    for code in langs:
+        news_by_lang[code] = await searxng_client.fetch_topics(code, max_results=4)
+        recent_by_lang[code] = await db.get_recent_news_topics(code, limit=5)
+
+    bundle, model_used = await llm_router.generate_news_bundle(news_by_lang, langs, recent_by_lang)
+    posted: dict[str, str] = {}
+
+    for code in langs:
+        cfg = LANG_CONFIG[code]
+        item = bundle.get(code)
+        if not isinstance(item, dict):
+            continue
+        channel = bot.get_channel(cfg.channel_id)
+        if channel is None:
+            try:
+                channel = await bot.fetch_channel(cfg.channel_id)
+            except Exception as exc:
+                logger.error("Cannot fetch channel for news %s: %s", code, exc)
+                continue
+
+        headline = str(item.get("headline", ""))[:250]
+        summary = str(item.get("summary", ""))
+        question = str(item.get("question", ""))
+        vocab = item.get("vocab") or []
+
+        embed = discord.Embed(
+            title=f"{cfg.emoji} 今日{cfg.name}時事 · Local News",
+            description=f"**{headline}**\n\n{summary[:1500]}",
+            color=int(cfg.accent_hex.lstrip('#'), 16),
+        )
+        for v in vocab[:3]:
+            if not isinstance(v, dict):
+                continue
+            embed.add_field(
+                name=f"{v.get('word', '')}（{v.get('reading', '')}）",
+                value=str(v.get("meaning", ""))[:200],
+                inline=True,
+            )
+        if question:
+            embed.add_field(name="💬 討論", value=question[:500], inline=False)
+        embed.set_footer(text=f"新聞來源：SearXNG · model: {model_used}")
+
+        try:
+            msg = await channel.send(embed=embed)
+            await db.save_news_digest(code, headline)
+            posted[code] = str(msg.id)
+        except Exception as exc:
+            logger.error("Failed to post news for %s: %s", code, exc)
+
+    return posted
+
+
 async def _resolve_context(message: discord.Message) -> tuple[str | None, dict | None]:
     """判斷這則訊息是否屬於 Bot 應該回應的語種與每日主題。"""
     # 1) 在 Bot 開設的 Thread 內
@@ -181,15 +260,24 @@ async def on_message(message: discord.Message) -> None:
         return
 
     thread_id = str(message.channel.id) if isinstance(message.channel, discord.Thread) else None
-    history = await db.get_recent_thread_history(thread_id, limit=2) if thread_id else []
+    # 討論串看同串歷史；頻道內（@mention / 回覆）看該語種最近互動，讓對話能延續
+    if thread_id:
+        history = await db.get_recent_thread_history(thread_id, limit=HISTORY_LIMIT)
+    else:
+        history = await db.get_recent_lang_history(lang, limit=HISTORY_LIMIT)
     topic = prompt["topic"] if prompt else "自由對話練習"
     questions = prompt["questions"] if prompt else []
     prompt_id = prompt["id"] if prompt else None
 
     async with message.channel.typing():
-        result, model_used = await llm_router.grade_reply(
-            lang, topic, questions, history, message.content.strip()
-        )
+        try:
+            result, model_used = await llm_router.grade_reply(
+                lang, topic, questions, history, message.content.strip()
+            )
+        except Exception as exc:
+            logger.exception("grade_reply failed: %s", exc)
+            await message.reply("不好意思，批改時出了點問題，請再試一次 🙏", mention_author=False)
+            return
         score = int(result.get("score", 5))
         verdict = result.get("verdict", "encourage")
         feedback = result.get("feedback", "很棒的嘗試！")
@@ -247,6 +335,24 @@ async def on_message(message: discord.Message) -> None:
 
 # ---------------- Slash Commands ---------------- #
 
+@bot.tree.command(name="news", description="看最近的當地新聞，順便學單字（可選語種）")
+@app_commands.choices(
+    lang=[
+        app_commands.Choice(name="全部四語種", value="all"),
+        app_commands.Choice(name="🇺🇸 英語", value="en"),
+        app_commands.Choice(name="🇯🇵 日語", value="ja"),
+        app_commands.Choice(name="🇩🇪 德語", value="de"),
+        app_commands.Choice(name="🇰🇷 韓語", value="ko"),
+    ]
+)
+async def news_cmd(interaction: discord.Interaction, lang: app_commands.Choice[str] | None = None) -> None:
+    await interaction.response.defer(ephemeral=False)
+    targets = None if (lang is None or lang.value == "all") else [lang.value]
+    posted = await post_news_digests(targets)
+    if not posted:
+        await interaction.followup.send("目前沒有可發送的新聞（請確認語種頻道與 SearXNG 設定）。", ephemeral=True)
+
+
 @bot.tree.command(name="rank", description="查看榮譽榜（不填語種顯示總榜）")
 @app_commands.choices(
     lang=[
@@ -266,8 +372,19 @@ async def rank_cmd(interaction: discord.Interaction, lang: app_commands.Choice[s
         buf = card_maker.make_leaderboard_card(title, rows)
         await interaction.followup.send(file=discord.File(buf, filename="leaderboard.png"))
     else:
-        lines = [f"{i}. **{r['display_name']}** — {r['points']} 分（{r['streak_days']} 天）" for i, r in enumerate(rows, 1)]
-        await interaction.followup.send(f"**{title}**\n" + ("\n".join(lines) or "目前還沒有紀錄。"))
+        medals = ["🥇", "🥈", "🥉"]
+        lines = []
+        for i, r in enumerate(rows, start=1):
+            badge = medals[i - 1] if i <= 3 else f"#{i}"
+            lines.append(f"**{badge}  {r['display_name']}** — {r['points']} 分（{r['streak_days']} 天）")
+        footer = [
+            "",
+            "🎯 **你的下一題**：到各語種頻道回覆練習題就會自動批改計分；",
+            "💡 **想更深解析**：打 `/explain` 看上一則回覆的文法拆解；",
+            "🗞 **想學時事**：打 `/news` 看最近的新聞話題。",
+        ]
+        body = "\n".join(lines) if lines else "目前還沒有紀錄。"
+        await interaction.followup.send(f"**{title}**\n{body}\n" + "\n".join(footer))
 
 
 @bot.tree.command(name="daily", description="手動觸發今日練習題（測試用）")
@@ -292,14 +409,19 @@ async def explain_cmd(interaction: discord.Interaction) -> None:
     await interaction.response.defer()
     last = await db.get_last_interaction(str(interaction.user.id))
     if not last:
-        await interaction.followup.send("找不到你先前的練習紀錄喔！")
+        await interaction.followup.send("找不到你先前的練習紀錄喔！先在各語種頻道回覆一題再來。")
         return
     try:
         text, model_used = await llm_router.generate_deep_explanation(
             last["lang"], last["user_msg"], last["bot_reply"]
         )
-        await interaction.followup.send(f"**深度解析（{model_used}）**\n{text[:1900]}")
+        # Discord 單訊息上限 2000 字，超過就分段送
+        chunks = [text[i:i + 1900] for i in range(0, len(text), 1900)] or [""]
+        await interaction.followup.send(f"**深度解析（{model_used}）**\n{chunks[0]}")
+        for c in chunks[1:]:
+            await interaction.followup.send(c)
     except Exception as exc:
+        logger.exception("explain failed: %s", exc)
         await interaction.followup.send(f"本機模型暫時無法連線：{exc}")
 
 
@@ -349,6 +471,19 @@ async def webhook_trigger(
     if not bot.is_ready():
         raise HTTPException(status_code=503, detail="Discord bot not ready yet")
     posted = await post_daily_prompts(payload.langs)
+    return {"status": "posted", "messages": posted}
+
+
+@app.post("/webhook/news")
+async def webhook_news(
+    payload: TriggerPayload,
+    x_webhook_secret: str | None = Header(default=None),
+) -> dict:
+    if WEBHOOK_SECRET and x_webhook_secret != WEBHOOK_SECRET:
+        raise HTTPException(status_code=401, detail="Invalid webhook secret")
+    if not bot.is_ready():
+        raise HTTPException(status_code=503, detail="Discord bot not ready yet")
+    posted = await post_news_digests(payload.langs)
     return {"status": "posted", "messages": posted}
 
 

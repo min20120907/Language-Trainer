@@ -64,6 +64,17 @@ CREATE TABLE IF NOT EXISTS interactions (
 
 CREATE INDEX IF NOT EXISTS idx_interactions_thread
     ON interactions (thread_id, id DESC);
+
+CREATE TABLE IF NOT EXISTS news_digests (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    digest_date TEXT NOT NULL,
+    lang TEXT NOT NULL,
+    headline TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_news_digests_lang
+    ON news_digests (lang, id DESC);
 """
 
 
@@ -169,6 +180,55 @@ async def get_recent_thread_history(thread_id: str, limit: int = 2) -> list[dict
         )
         rows = await cur.fetchall()
         return [dict(r) for r in reversed(rows)]
+
+
+async def get_recent_lang_history(lang: str, limit: int = 6) -> list[dict]:
+    """該語種最近的互動（不分討論串），讓頻道內的對話也有上下文。"""
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute(
+            """
+            SELECT user_msg, bot_reply, created_at
+            FROM interactions
+            WHERE lang = ?
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (lang, limit),
+        )
+        rows = list(await cur.fetchall())
+        return [dict(r) for r in reversed(rows)]
+
+
+async def get_recent_topics(lang: str, limit: int = 6) -> list[str]:
+    """該語種最近出過的主題，用來避免每日題目重複。"""
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute(
+            "SELECT topic FROM daily_prompts WHERE lang = ? ORDER BY id DESC LIMIT ?",
+            (lang, limit),
+        )
+        rows = await cur.fetchall()
+        return [r[0] for r in rows if r and r[0]]
+
+
+async def save_news_digest(lang: str, headline: str) -> None:
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "INSERT INTO news_digests (digest_date, lang, headline, created_at) VALUES (?, ?, ?, ?)",
+            (_today_str(), lang, headline[:300], _now_iso()),
+        )
+        await db.commit()
+
+
+async def get_recent_news_topics(lang: str, limit: int = 5) -> list[str]:
+    """該語種最近發過的時事標題，避免新聞摘要每天重複。"""
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute(
+            "SELECT headline FROM news_digests WHERE lang = ? ORDER BY id DESC LIMIT ?",
+            (lang, limit),
+        )
+        rows = await cur.fetchall()
+        return [r[0] for r in rows if r and r[0]]
 
 
 async def award_points_and_log(
